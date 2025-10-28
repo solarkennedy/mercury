@@ -50,6 +50,8 @@
 #    include <sys/socket.h>
 #    include <sys/uio.h> /* for struct iovec */
 #    include <unistd.h>
+#    include <endian.h> /* for htole32, le32toh */
+#    include <arpa/inet.h> /* for inet_ntop, inet_pton */
 #endif
 #include <ctype.h>
 #include <stdio.h>
@@ -228,6 +230,16 @@
       FI_SOURCE | FI_SOURCE_ERR | FI_MULTI_RECV,                               \
       NA_OFI_WAIT_FD | NA_OFI_LOC_INFO | NA_OFI_HMEM | NA_OFI_AV_AUTH_KEY      \
     )                                                                          \
+    X(NA_OFI_PROV_EFA,                                                         \
+      "efa",                                                                   \
+      "",                                                                      \
+      FI_ADDR_EFA,                                                             \
+      FI_ADDR_EFA,                                                             \
+      FI_PROGRESS_MANUAL,                                                      \
+      FI_PROTO_EFA,                                                            \
+      FI_MULTI_RECV,                                                           \
+      0                                                                        \
+    )                                                                          \
     X(NA_OFI_PROV_MAX, "", "", 0, 0, 0, 0, 0, 0)
 /* clang-format on */
 
@@ -345,6 +357,9 @@ static unsigned long const na_ofi_prov_flags[] = {NA_OFI_PROV_TYPES};
  * Override default to 128k
  */
 #define NA_OFI_CQ_SIZE (131072)
+
+/* EFA maximum CQ size is 32K */
+#define NA_OFI_EFA_CQ_SIZE (32768)
 
 /* Default OP multi CQ size */
 #define NA_OFI_OP_MULTI_CQ_SIZE (NA_OFI_CQ_EVENT_NUM * 4)
@@ -525,6 +540,11 @@ struct na_ofi_cxi_addr {
     uint16_t vni;
 };
 #endif
+/* EFA address (32 bytes, opaque) */
+struct na_ofi_efa_addr {
+    uint8_t addr[32];
+};
+
 
 /* String address */
 struct na_ofi_str_addr {
@@ -541,6 +561,7 @@ union na_ofi_raw_addr {
     struct na_ofi_opx_addr opx;
     struct na_ofi_gni_addr gni;
     struct na_ofi_cxi_addr cxi;
+    struct na_ofi_efa_addr efa;
     struct na_ofi_str_addr str;
 };
 
@@ -952,6 +973,8 @@ static na_return_t
 na_ofi_str_to_cxi(const char *str, const struct cxi_auth_key *cxi_auth_key,
     struct na_ofi_cxi_addr *cxi_addr);
 static na_return_t
+na_ofi_str_to_efa(const char *str, struct na_ofi_efa_addr *efa_addr);
+static na_return_t
 na_ofi_str_to_str(const char *str, struct na_ofi_str_addr *str_addr);
 
 /**
@@ -975,6 +998,10 @@ static NA_INLINE uint64_t
 na_ofi_gni_to_key(const struct na_ofi_gni_addr *addr);
 static NA_INLINE uint64_t
 na_ofi_cxi_to_key(const struct na_ofi_cxi_addr *addr);
+
+static NA_INLINE uint64_t
+na_ofi_efa_to_key(const struct na_ofi_efa_addr *addr);
+
 static NA_INLINE uint64_t
 na_ofi_str_to_key(const struct na_ofi_str_addr *addr);
 
@@ -2424,6 +2451,8 @@ na_ofi_prov_addr_size(int addr_format)
             return sizeof(struct na_ofi_gni_addr);
         case FI_ADDR_CXI:
             return sizeof(struct na_ofi_cxi_addr);
+        case FI_ADDR_EFA:
+            return sizeof(struct na_ofi_efa_addr);
         case FI_ADDR_STR:
             return sizeof(struct na_ofi_str_addr);
         default:
@@ -2472,6 +2501,9 @@ na_ofi_str_to_raw_addr(const char *str, int addr_format,
             return na_ofi_str_to_cxi(str,
                 (auth_key != NULL) ? &auth_key->cxi_auth_key : NULL,
                 &addr->cxi);
+        case FI_ADDR_EFA:
+            /* EFA addresses are opaque, parse as hex string */
+            return na_ofi_str_to_efa(str, &addr->efa);
         case FI_ADDR_STR:
             return na_ofi_str_to_str(str, &addr->str);
         default:
@@ -2766,6 +2798,63 @@ error:
 
 /*---------------------------------------------------------------------------*/
 static na_return_t
+na_ofi_str_to_efa(const char *str, struct na_ofi_efa_addr *efa_addr)
+{
+    na_return_t ret;
+    char ipv6_str[INET6_ADDRSTRLEN];
+    uint32_t qpn, node_id;
+    int rc;
+
+    /* Make sure unused fields are set to 0 */
+    memset(efa_addr, 0, sizeof(*efa_addr));
+
+    NA_LOG_SUBSYS_DEBUG(addr, "Parsing EFA address string: %s", str);
+
+    /* EFA addresses from Mercury are in format: ofi+efa://[ipv6]:qpn:node_id
+     * Parse the IPv6 address, QPN, and node ID */
+    rc = sscanf(str, "%*[^:]://[%46[^]]]:%u:%u", ipv6_str, &qpn, &node_id);
+    NA_CHECK_SUBSYS_ERROR(addr, rc != 3, error, ret, NA_PROTONOSUPPORT,
+        "Could not parse EFA address string: %s (expected format: "
+        "ofi+efa://[ipv6]:qpn:node_id) - sscanf returned %d",
+        str, rc);
+
+    NA_LOG_SUBSYS_DEBUG(addr, "Parsed components: ipv6=%s qpn=%u node_id=%u",
+        ipv6_str, qpn, node_id);
+
+    /* Convert IPv6 string to binary (first 16 bytes) */
+    rc = inet_pton(AF_INET6, ipv6_str, efa_addr->addr);
+    NA_CHECK_SUBSYS_ERROR(addr, rc != 1, error, ret, NA_PROTONOSUPPORT,
+        "Could not convert IPv6 address: %s (inet_pton returned %d)",
+        ipv6_str, rc);
+
+    /* Store QPN in bytes 16-19 (little-endian) */
+    *((uint32_t *) (efa_addr->addr + 16)) = htole32(qpn);
+
+    /* Store node ID in bytes 20-23 (little-endian) */
+    *((uint32_t *) (efa_addr->addr + 20)) = htole32(node_id);
+
+    /* Bytes 24-31 remain zero */
+
+    NA_LOG_SUBSYS_DEBUG(addr, "EFA addr successfully parsed: [%s]:%u:%u",
+        ipv6_str, qpn, node_id);
+
+    /* Print hex dump of result for debugging */
+    char hex_dump[256];
+    char *p = hex_dump;
+    for (int i = 0; i < 32 && p < hex_dump + sizeof(hex_dump) - 3; i++) {
+        p += snprintf(p, 4, "%02x ", (unsigned char)efa_addr->addr[i]);
+    }
+    NA_LOG_SUBSYS_DEBUG(addr, "EFA addr binary (32 bytes): %s", hex_dump);
+
+    return NA_SUCCESS;
+
+error:
+    NA_LOG_SUBSYS_ERROR(addr, "Failed to parse EFA address: %s", str);
+    return ret;
+}
+
+/*---------------------------------------------------------------------------*/
+static na_return_t
 na_ofi_str_to_str(const char *str, struct na_ofi_str_addr *str_addr)
 {
     na_return_t ret;
@@ -2804,6 +2893,8 @@ na_ofi_raw_addr_to_key(int addr_format, const union na_ofi_raw_addr *addr)
             return na_ofi_gni_to_key(&addr->gni);
         case FI_ADDR_CXI:
             return na_ofi_cxi_to_key(&addr->cxi);
+        case FI_ADDR_EFA:
+            return na_ofi_efa_to_key(&addr->efa);
         case FI_ADDR_STR:
             return na_ofi_str_to_key(&addr->str);
         default:
@@ -2882,6 +2973,15 @@ na_ofi_cxi_to_key(const struct na_ofi_cxi_addr *addr)
 
 /*---------------------------------------------------------------------------*/
 static NA_INLINE uint64_t
+na_ofi_efa_to_key(const struct na_ofi_efa_addr *addr)
+{
+    /* EFA address is opaque, hash first 8 bytes */
+    const uint64_t *key_ptr = (const uint64_t *) addr->addr;
+    return *key_ptr;
+}
+
+/*---------------------------------------------------------------------------*/
+static NA_INLINE uint64_t
 na_ofi_str_to_key(const struct na_ofi_str_addr *addr)
 {
     return (uint64_t) hg_hash_string(addr->buf);
@@ -2924,6 +3024,8 @@ na_ofi_raw_addr_serialize_size(int addr_format)
             return sizeof(struct na_ofi_gni_addr);
         case FI_ADDR_CXI:
             return sizeof(struct na_ofi_cxi_addr);
+        case FI_ADDR_EFA:
+            return sizeof(struct na_ofi_efa_addr);
         case FI_ADDR_STR:
             return sizeof(struct na_ofi_str_addr);
         default:
@@ -3007,6 +3109,13 @@ na_ofi_raw_addr_serialize(int addr_format, void *buf, size_t buf_size,
                 NA_OVERFLOW, "Buffer size (%zu) too small to copy addr",
                 buf_size);
             memcpy(buf, &addr->cxi, sizeof(addr->cxi));
+            break;
+        case FI_ADDR_EFA:
+            NA_CHECK_SUBSYS_ERROR(addr,
+                buf_size < sizeof(struct na_ofi_efa_addr), error, ret,
+                NA_OVERFLOW, "Buffer size (%zu) too small to copy addr",
+                buf_size);
+            memcpy(buf, &addr->efa, sizeof(addr->efa));
             break;
         case FI_ADDR_STR:
             NA_CHECK_SUBSYS_ERROR(addr,
@@ -3108,6 +3217,13 @@ na_ofi_raw_addr_deserialize(int addr_format, union na_ofi_raw_addr *addr,
 #else
             (void) auth_key;
 #endif
+            break;
+        case FI_ADDR_EFA:
+            NA_CHECK_SUBSYS_ERROR(addr,
+                buf_size < sizeof(struct na_ofi_efa_addr), error, ret,
+                NA_OVERFLOW, "Buffer size (%zu) too small to copy addr",
+                buf_size);
+            memcpy(&addr->efa, buf, sizeof(addr->efa));
             break;
         case FI_ADDR_STR:
             NA_CHECK_SUBSYS_ERROR(addr,
@@ -3219,13 +3335,23 @@ na_ofi_addr_map_lookup(
 {
     hg_hash_table_value_t value = NULL;
 
+    NA_LOG_SUBSYS_DEBUG(addr, "  [ADDR MAP] Looking up key %" PRIu64 " in hash table",
+        addr_key->val);
+
     /* Lookup key */
     hg_thread_rwlock_rdlock(&na_ofi_map->lock);
     value = hg_hash_table_lookup(
         na_ofi_map->key_map, (hg_hash_table_key_t) addr_key);
     hg_thread_rwlock_release_rdlock(&na_ofi_map->lock);
 
-    return (value == HG_HASH_TABLE_NULL) ? NULL : (struct na_ofi_addr *) value;
+    if (value == HG_HASH_TABLE_NULL) {
+        NA_LOG_SUBSYS_DEBUG(addr, "  [ADDR MAP] ✗ Key not found in hash table");
+        return NULL;
+    } else {
+        NA_LOG_SUBSYS_DEBUG(addr, "  [ADDR MAP] ✓ Key found in hash table, addr=%p",
+            value);
+        return (struct na_ofi_addr *) value;
+    }
 }
 
 /*---------------------------------------------------------------------------*/
@@ -3309,8 +3435,37 @@ na_ofi_addr_map_insert(struct na_ofi_class *na_ofi_class,
 #endif
 
     /* Insert addr into AV if key not found */
+    NA_LOG_SUBSYS_DEBUG(addr, "  [FI_AV_INSERT] Calling fi_av_insert...");
+    NA_LOG_SUBSYS_DEBUG(addr, "    fi_flags=0x%" PRIx64, fi_flags);
+    NA_LOG_SUBSYS_DEBUG(addr, "    Input fi_addr=%" PRIu64, na_ofi_addr->fi_addr);
+
+    /* For EFA, dump the address being inserted */
+    if (na_ofi_class->fi_info->addr_format == FI_ADDR_EFA) {
+        NA_LOG_SUBSYS_DEBUG(addr, "    EFA address being inserted (32 bytes):");
+        for (int i = 0; i < 32; i += 16) {
+            NA_LOG_SUBSYS_DEBUG(addr, "      %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                na_ofi_addr->addr_key.addr.efa.addr[i], na_ofi_addr->addr_key.addr.efa.addr[i+1],
+                na_ofi_addr->addr_key.addr.efa.addr[i+2], na_ofi_addr->addr_key.addr.efa.addr[i+3],
+                na_ofi_addr->addr_key.addr.efa.addr[i+4], na_ofi_addr->addr_key.addr.efa.addr[i+5],
+                na_ofi_addr->addr_key.addr.efa.addr[i+6], na_ofi_addr->addr_key.addr.efa.addr[i+7],
+                na_ofi_addr->addr_key.addr.efa.addr[i+8], na_ofi_addr->addr_key.addr.efa.addr[i+9],
+                na_ofi_addr->addr_key.addr.efa.addr[i+10], na_ofi_addr->addr_key.addr.efa.addr[i+11],
+                na_ofi_addr->addr_key.addr.efa.addr[i+12], na_ofi_addr->addr_key.addr.efa.addr[i+13],
+                na_ofi_addr->addr_key.addr.efa.addr[i+14], na_ofi_addr->addr_key.addr.efa.addr[i+15]);
+        }
+    }
+
     rc = fi_av_insert(na_ofi_class->domain->fi_av, &na_ofi_addr->addr_key.addr,
         1, &na_ofi_addr->fi_addr, fi_flags, NULL);
+
+    if (rc < 1) {
+        NA_LOG_SUBSYS_DEBUG(addr, "  [FI_AV_INSERT] ✗ FAILED! rc=%d (%s)",
+            rc, fi_strerror(-rc));
+    } else {
+        NA_LOG_SUBSYS_DEBUG(addr, "  [FI_AV_INSERT] ✓ SUCCESS! Inserted %d address(es)", rc);
+        NA_LOG_SUBSYS_DEBUG(addr, "    Output fi_addr=%" PRIu64, na_ofi_addr->fi_addr);
+    }
+
     NA_CHECK_SUBSYS_ERROR(addr, rc < 1, error, ret, na_ofi_errno_to_na(-rc),
         "fi_av_insert() failed, inserted: %d", rc);
 
@@ -3567,8 +3722,13 @@ na_ofi_getinfo(enum na_ofi_prov_type prov_type, const struct na_ofi_info *info,
     hints->tx_attr->comp_order = 0; /* deprecated */
     hints->rx_attr->comp_order = 0; /* deprecated */
 
-    /* Generate completion event when it is safe to re-use buffer */
-    hints->tx_attr->op_flags = FI_INJECT_COMPLETE;
+    /* Generate completion event when it is safe to re-use buffer.
+     * EFA does not support FI_INJECT_COMPLETE, but its default completion
+     * semantics already guarantee buffers are safe to reuse on completion. */
+    if (prov_type != NA_OFI_PROV_EFA)
+        hints->tx_attr->op_flags = FI_INJECT_COMPLETE;
+    else
+        hints->tx_attr->op_flags = 0;
 
     /* Resource management will be enabled for this provider domain. */
     hints->domain_attr->resource_mgmt = FI_RM_ENABLED;
@@ -4468,6 +4628,7 @@ na_ofi_set_domain_ops(
         case NA_OFI_PROV_PSM2:
         case NA_OFI_PROV_OPX:
         case NA_OFI_PROV_VERBS_RXM:
+        case NA_OFI_PROV_EFA:
             break;
         case NA_OFI_PROV_NULL:
         default:
@@ -4634,6 +4795,7 @@ na_ofi_parse_auth_key(const char *str, enum na_ofi_prov_type prov_type,
         case NA_OFI_PROV_PSM2:
         case NA_OFI_PROV_OPX:
         case NA_OFI_PROV_VERBS_RXM:
+        case NA_OFI_PROV_EFA:
         default:
             NA_LOG_SUBSYS_FATAL(
                 cls, "unsupported provider: %s", na_ofi_prov_name[prov_type]);
@@ -5546,7 +5708,11 @@ na_ofi_eq_open(const struct na_ofi_fabric *na_ofi_fabric,
     if (!no_wait) {
         if (na_ofi_prov_flags[na_ofi_fabric->prov_type] & NA_OFI_WAIT_FD)
             cq_attr.wait_obj = FI_WAIT_FD; /* Wait on fd */
-#if FI_VERSION_LT(FI_COMPILE_VERSION, FI_VERSION(2, 0))
+        else if ((na_ofi_prov_flags[na_ofi_fabric->prov_type] &
+                     (NA_OFI_WAIT_SET | NA_OFI_WAIT_FD)) == 0)
+            /* Provider supports no wait mechanisms (e.g., EFA), use polling */
+            cq_attr.wait_obj = FI_WAIT_NONE;
+#if FI_VERSION_LT(FI_COMPILE_VERSION, FI_VERSION(2,0))
         else {
             struct fi_wait_attr wait_attr = {0};
 
@@ -5564,7 +5730,13 @@ na_ofi_eq_open(const struct na_ofi_fabric *na_ofi_fabric,
     }
     cq_attr.wait_cond = FI_CQ_COND_NONE;
     cq_attr.format = FI_CQ_FORMAT_TAGGED;
-    cq_attr.size = NA_OFI_CQ_SIZE;
+    
+    /* EFA has a smaller maximum CQ size than other providers */
+    if (na_ofi_fabric->prov_type == NA_OFI_PROV_EFA)
+        cq_attr.size = NA_OFI_EFA_CQ_SIZE;
+    else
+        cq_attr.size = NA_OFI_CQ_SIZE;
+    
     if (cpu >= 0) {
         NA_LOG_SUBSYS_DEBUG(ctx, "Setting CQ signaling_vector to cpu %d", cpu);
         cq_attr.flags = FI_AFFINITY;
@@ -5708,21 +5880,49 @@ na_ofi_get_uri(const struct na_ofi_fabric *na_ofi_fabric,
     na_return_t ret = NA_SUCCESS;
     int rc;
 
-    /* Convert FI address to a printable string */
-    fi_av_straddr(
-        na_ofi_domain->fi_av, &addr_key->addr, fi_addr_str, &fi_addr_strlen);
-    NA_CHECK_SUBSYS_ERROR(addr, fi_addr_strlen > NA_OFI_MAX_URI_LEN, out, ret,
-        NA_OVERFLOW, "fi_av_straddr() address truncated, addrlen: %zu",
-        fi_addr_strlen);
+    /* Handle EFA addresses specially - they're opaque and can't use fi_av_straddr */
+    if (na_ofi_fabric->prov_type == NA_OFI_PROV_EFA) {
+        char ipv6_str[INET6_ADDRSTRLEN];
+        struct in6_addr ipv6_addr;
+        uint32_t qpn, node_id;
 
-    NA_LOG_SUBSYS_DEBUG(addr, "fi_av_straddr() returned \"%s\"", fi_addr_str);
+        /* Extract IPv6 address from first 16 bytes */
+        memcpy(&ipv6_addr, addr_key->addr.efa.addr, 16);
+        inet_ntop(AF_INET6, &ipv6_addr, ipv6_str, sizeof(ipv6_str));
 
-    /* Remove unnecessary "://" prefix from string if present */
-    fi_addr_str_ptr = strstr(fi_addr_str, "://");
-    if (fi_addr_str_ptr != NULL)
-        fi_addr_str_ptr += 3;
-    else
+        /* Extract QPN from bytes 16-19 */
+        memcpy(&qpn, addr_key->addr.efa.addr + 16, 4);
+        qpn = le32toh(qpn);
+
+        /* Extract node ID from bytes 20-23 */
+        memcpy(&node_id, addr_key->addr.efa.addr + 20, 4);
+        node_id = le32toh(node_id);
+
+        /* Format as ofi+efa://[ipv6]:qpn:node_id */
+        rc = snprintf(fi_addr_str, sizeof(fi_addr_str), "[%s]:%u:%u",
+            ipv6_str, qpn, node_id);
+        NA_CHECK_SUBSYS_ERROR(addr, rc < 0 || rc >= (int)sizeof(fi_addr_str), out, ret,
+            NA_OVERFLOW, "snprintf() failed for EFA address, rc: %d", rc);
+
         fi_addr_str_ptr = fi_addr_str;
+        NA_LOG_SUBSYS_DEBUG(addr, "EFA address formatted as: %s", fi_addr_str);
+    } else {
+        /* Convert FI address to a printable string using libfabric */
+        fi_av_straddr(
+            na_ofi_domain->fi_av, &addr_key->addr, fi_addr_str, &fi_addr_strlen);
+        NA_CHECK_SUBSYS_ERROR(addr, fi_addr_strlen > NA_OFI_MAX_URI_LEN, out, ret,
+            NA_OVERFLOW, "fi_av_straddr() address truncated, addrlen: %zu",
+            fi_addr_strlen);
+
+        NA_LOG_SUBSYS_DEBUG(addr, "fi_av_straddr() returned \"%s\"", fi_addr_str);
+
+        /* Remove unnecessary "://" prefix from string if present */
+        fi_addr_str_ptr = strstr(fi_addr_str, "://");
+        if (fi_addr_str_ptr != NULL)
+            fi_addr_str_ptr += 3;
+        else
+            fi_addr_str_ptr = fi_addr_str;
+    }
 
     addr_strlen =
         strlen(fi_addr_str_ptr) + strlen(na_ofi_fabric->prov_name) + 3;
@@ -6043,6 +6243,11 @@ na_ofi_msg_send_common(struct na_ofi_class *na_ofi_class,
 {
     na_return_t ret;
 
+    NA_LOG_SUBSYS_DEBUG(msg, "=== MSG SEND START ===");
+    NA_LOG_SUBSYS_DEBUG(msg, "buf_size=%zu, tag=0x%" PRIx64, buf_size, tag);
+    NA_LOG_SUBSYS_DEBUG(msg, "na_ofi_addr=%p, fi_addr=%" PRIu64,
+        (void*)na_ofi_addr, na_ofi_addr ? na_ofi_addr->fi_addr : 0);
+
     /* Check op_id */
     NA_CHECK_SUBSYS_ERROR(op, na_ofi_op_id == NULL, error, ret, NA_INVALID_ARG,
         "Invalid operation ID");
@@ -6069,21 +6274,32 @@ na_ofi_msg_send_common(struct na_ofi_class *na_ofi_class,
                     : NULL,
         .tag = tag};
 
+    NA_LOG_SUBSYS_DEBUG(msg, "Using fi_addr=%" PRIu64 " for send",
+        na_ofi_op_id->info.msg.fi_addr);
+
     /* OPX requires context2 to pass persistent address down to provider */
     if ((int) na_ofi_class->fi_info->addr_format == FI_ADDR_OPX)
         na_ofi_op_id->fi_ctx[0].internal[0] = &na_ofi_addr->addr_key.addr.opx;
 
+    NA_LOG_SUBSYS_DEBUG(msg, "Calling msg_op (send operation)...");
     ret = msg_op(
         na_ofi_context->fi_tx, &na_ofi_op_id->info.msg, &na_ofi_op_id->fi_ctx);
+
     if (ret != NA_SUCCESS) {
         if (ret == NA_AGAIN) {
+            NA_LOG_SUBSYS_DEBUG(msg, "msg_op returned NA_AGAIN, will retry");
             na_ofi_op_id->retry_op.msg = msg_op;
             na_ofi_op_retry(
                 na_ofi_context, na_ofi_class->op_retry_timeout, na_ofi_op_id);
-        } else
+        } else {
+            NA_LOG_SUBSYS_DEBUG(msg, "✗ msg_op FAILED with ret=%d", ret);
             NA_GOTO_SUBSYS_ERROR_NORET(msg, release, "Could not post msg send");
+        }
+    } else {
+        NA_LOG_SUBSYS_DEBUG(msg, "✓ msg_op succeeded");
     }
 
+    NA_LOG_SUBSYS_DEBUG(msg, "=== MSG SEND END ===");
     return NA_SUCCESS;
 
 release:
@@ -6106,6 +6322,12 @@ na_ofi_msg_recv_common(struct na_ofi_class *na_ofi_class,
     uint64_t tag_mask, struct na_ofi_op_id *na_ofi_op_id)
 {
     na_return_t ret;
+
+    NA_LOG_SUBSYS_DEBUG(msg, "=== MSG RECV START ===");
+    NA_LOG_SUBSYS_DEBUG(msg, "buf_size=%zu, tag=0x%" PRIx64 ", tag_mask=0x%" PRIx64,
+        buf_size, tag, tag_mask);
+    NA_LOG_SUBSYS_DEBUG(msg, "na_ofi_addr=%p, fi_addr=%" PRIu64,
+        (void*)na_ofi_addr, na_ofi_addr ? na_ofi_addr->fi_addr : (uint64_t)FI_ADDR_UNSPEC);
 
     /* Check op_id */
     NA_CHECK_SUBSYS_ERROR(op, na_ofi_op_id == NULL, error, ret, NA_INVALID_ARG,
@@ -6137,17 +6359,27 @@ na_ofi_msg_recv_common(struct na_ofi_class *na_ofi_class,
         .tag = tag,
         .tag_mask = tag_mask};
 
+    NA_LOG_SUBSYS_DEBUG(msg, "Using fi_addr=%" PRIu64 " for recv",
+        na_ofi_op_id->info.msg.fi_addr);
+    NA_LOG_SUBSYS_DEBUG(msg, "Calling msg_op (recv operation)...");
+
     ret = msg_op(
         na_ofi_context->fi_rx, &na_ofi_op_id->info.msg, &na_ofi_op_id->fi_ctx);
     if (ret != NA_SUCCESS) {
         if (ret == NA_AGAIN) {
+            NA_LOG_SUBSYS_DEBUG(msg, "msg_op returned NA_AGAIN, will retry");
             na_ofi_op_id->retry_op.msg = msg_op;
             na_ofi_op_retry(
                 na_ofi_context, na_ofi_class->op_retry_timeout, na_ofi_op_id);
-        } else
+        } else {
+            NA_LOG_SUBSYS_DEBUG(msg, "✗ msg_op FAILED with ret=%d", ret);
             NA_GOTO_SUBSYS_ERROR_NORET(msg, release, "Could not post msg recv");
+        }
+    } else {
+        NA_LOG_SUBSYS_DEBUG(msg, "✓ msg_op succeeded");
     }
 
+    NA_LOG_SUBSYS_DEBUG(msg, "=== MSG RECV END ===");
     return NA_SUCCESS;
 
 release:
@@ -8425,6 +8657,10 @@ na_ofi_addr_lookup(na_class_t *na_class, const char *name, na_addr_t **addr_p)
     struct na_ofi_addr *na_ofi_addr = NULL;
     na_return_t ret;
 
+    NA_LOG_SUBSYS_DEBUG(addr, "=== ADDR LOOKUP START ===");
+    NA_LOG_SUBSYS_DEBUG(addr, "Looking up address: %s", name);
+    NA_LOG_SUBSYS_DEBUG(addr, "Address format: %d", addr_format);
+
     /* Check provider from name */
     NA_CHECK_SUBSYS_FATAL(addr,
         NA_OFI_CLASS(na_class)->fabric->prov_type != NA_OFI_PROV_TCP &&
@@ -8433,29 +8669,55 @@ na_ofi_addr_lookup(na_class_t *na_class, const char *name, na_addr_t **addr_p)
         name);
 
     /* Convert name to raw address */
+    NA_LOG_SUBSYS_DEBUG(addr, "Converting string to raw address...");
     ret = na_ofi_str_to_raw_addr(
         name, addr_format, na_ofi_class->domain->auth_key, &addr_key.addr);
     NA_CHECK_SUBSYS_NA_ERROR(
         addr, error, ret, "Could not convert string to address");
+    NA_LOG_SUBSYS_DEBUG(addr, "✓ String to raw address conversion succeeded");
 
     /* Create key from addr for faster lookups */
     addr_key.val = na_ofi_raw_addr_to_key(addr_format, &addr_key.addr);
     NA_CHECK_SUBSYS_ERROR(addr, addr_key.val == 0, error, ret,
         NA_PROTONOSUPPORT, "Could not generate key from addr");
+    NA_LOG_SUBSYS_DEBUG(addr, "✓ Generated key: %" PRIu64, addr_key.val);
+
+    /* Hex dump the raw address for EFA */
+    if (addr_format == FI_ADDR_EFA) {
+        NA_LOG_SUBSYS_DEBUG(addr, "EFA raw address (32 bytes):");
+        for (int i = 0; i < 32; i += 16) {
+            NA_LOG_SUBSYS_DEBUG(addr, "  %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                addr_key.addr.efa.addr[i], addr_key.addr.efa.addr[i+1],
+                addr_key.addr.efa.addr[i+2], addr_key.addr.efa.addr[i+3],
+                addr_key.addr.efa.addr[i+4], addr_key.addr.efa.addr[i+5],
+                addr_key.addr.efa.addr[i+6], addr_key.addr.efa.addr[i+7],
+                addr_key.addr.efa.addr[i+8], addr_key.addr.efa.addr[i+9],
+                addr_key.addr.efa.addr[i+10], addr_key.addr.efa.addr[i+11],
+                addr_key.addr.efa.addr[i+12], addr_key.addr.efa.addr[i+13],
+                addr_key.addr.efa.addr[i+14], addr_key.addr.efa.addr[i+15]);
+        }
+    }
 
     /* Lookup key and create new addr if it does not exist.
      * When using auth keys, peers must either share the same global key or use
      * the same base key when using FI_AV_AUTH_KEY to be able to communicate. */
+    NA_LOG_SUBSYS_DEBUG(addr, "Looking up key in address map...");
     ret = na_ofi_addr_key_lookup(
         na_ofi_class, &addr_key, FI_ADDR_NOTAVAIL, &na_ofi_addr, 0);
     NA_CHECK_SUBSYS_NA_ERROR(
         addr, error, ret, "Could not lookup address key for %s", name);
+
+    NA_LOG_SUBSYS_DEBUG(addr, "✓ Address lookup succeeded");
+    NA_LOG_SUBSYS_DEBUG(addr, "  na_ofi_addr=%p, fi_addr=%" PRIu64,
+        (void*)na_ofi_addr, na_ofi_addr->fi_addr);
+    NA_LOG_SUBSYS_DEBUG(addr, "=== ADDR LOOKUP END ===");
 
     *addr_p = (na_addr_t *) na_ofi_addr;
 
     return NA_SUCCESS;
 
 error:
+    NA_LOG_SUBSYS_DEBUG(addr, "✗ Address lookup FAILED with error %d", ret);
     return ret;
 }
 
